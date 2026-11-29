@@ -1,0 +1,303 @@
+use super::*;
+
+/// Only what asks the member to act is waited on: a participant message, or a request opened to
+/// it or answered for it. Notices, introductions, closures and work events only inform.
+#[test]
+fn only_actionable_items_are_waited_for() {
+    let mut message = delivery("feature", 5, 120);
+    message.receipted = Some(at("a", 130));
+    message.active = Some(at("a", 190));
+    let notice = Delivery {
+        actionable: false,
+        ..delivery("feature", 6, 125)
+    };
+    let facts = Facts {
+        deliveries: vec![message, notice],
+        ..Facts::default()
+    };
+    let got: Vec<_> = waits(
+        &facts,
+        Window {
+            from_ms: 100,
+            until_ms: 200,
+        },
+    )
+    .into_iter()
+    .map(|w| (w.cause, w.id, w.start_ms, w.end_ms))
+    .collect();
+    assert_eq!(
+        got,
+        vec![(Some(WaitCause::Delivery), "item 5".to_owned(), 120, 130)]
+    );
+}
+
+/// A revision records which fields changed, not their values. Values known from registration,
+/// an event or the end state carry across revisions that left the field alone, forward and back.
+#[test]
+fn item_state_carries_across_revisions_that_left_a_field_alone() {
+    let mut revisions = vec![
+        registered(100),
+        revision(110, &["next_action"], None, None, None),
+        // An event carries stage and HITL, never the blocked flag.
+        revision(120, &["stage"], Some("ready_to_merge"), Some(false), None),
+        revision(130, &["hitl"], None, None, None),
+        revision(140, &["blocked_operation"], None, None, None),
+        // The end state.
+        revision(
+            150,
+            &["next_action"],
+            Some("ready_to_merge"),
+            Some(true),
+            Some(true),
+        ),
+    ];
+    fill_states(&mut revisions);
+    let got: Vec<_> = revisions
+        .iter()
+        .map(|r| (r.state.stage.as_deref(), r.state.hitl, r.state.blocked))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (Some("planning"), Some(false), Some(false)),
+            (Some("planning"), Some(false), Some(false)),
+            (Some("ready_to_merge"), Some(false), Some(false)),
+            (Some("ready_to_merge"), Some(true), Some(false)),
+            (Some("ready_to_merge"), Some(true), Some(true)),
+            (Some("ready_to_merge"), Some(true), Some(true)),
+        ]
+    );
+    // A change no record gives a value for stays unknown until one does.
+    let mut gap = vec![
+        registered(100),
+        revision(110, &["stage"], None, None, None),
+        revision(120, &["stage"], Some("merged"), Some(false), Some(false)),
+    ];
+    fill_states(&mut gap);
+    assert_eq!(gap[1].state.stage, None);
+    assert_eq!(gap[1].state.hitl, Some(false));
+}
+
+/// An item marked ready to merge with HITL on waits on human review, for its owner, until its
+/// stage or flag changes. A span whose stage or flag no record gives is left out and counted.
+#[test]
+fn a_hitl_item_ready_to_merge_waits_on_human_review() {
+    let facts = Facts {
+        seats: vec![seat("feature", "feature_lead", "claude")],
+        work_items: vec![
+            work_item(
+                "feature",
+                "w",
+                vec![
+                    registered(100),
+                    revision(
+                        120,
+                        &["hitl", "stage"],
+                        Some("ready_to_merge"),
+                        Some(true),
+                        None,
+                    ),
+                    revision(130, &["next_action"], None, None, None),
+                    revision(160, &["stage"], Some("merged"), Some(true), Some(false)),
+                ],
+            ),
+            work_item(
+                "feature",
+                "v",
+                vec![
+                    registered(100),
+                    revision(140, &["stage"], None, None, None),
+                    revision(300, &["stage"], Some("in_review"), Some(false), Some(false)),
+                ],
+            ),
+        ],
+        ..Facts::default()
+    };
+    let window = Window {
+        from_ms: 100,
+        until_ms: 200,
+    };
+    let got: Vec<_> = waits(&facts, window)
+        .into_iter()
+        .map(|w| (w.seat.1, w.cause, w.id, w.start_ms, w.end_ms, w.open))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(
+            "feature".to_owned(),
+            Some(WaitCause::HumanReview),
+            "work item w".to_owned(),
+            120,
+            160,
+            false
+        )]
+    );
+    let mut o = String::new();
+    render_waits(&mut o, &facts, window);
+    assert!(
+        o.contains("\n  work item spans with no recorded stage or HITL flag: 1 (left out of human review)\n"),
+        "{o}"
+    );
+}
+
+/// Blocked, stale and unresponsive are evidence that work stopped, listed apart from the waits.
+/// Blocked work with an open request, or a quiet item whose owner has an open wait, is
+/// explained and not listed. The blocked text is never read.
+#[test]
+fn progress_lists_what_stopped_with_nothing_recorded_to_explain_it() {
+    let mut unread = delivery("lead", 6, 140);
+    unread.offered = Some(at("a", 141));
+    let facts = Facts {
+        seats: vec![
+            seat("feature", "feature_lead", "claude"),
+            seat("other", "feature_lead", "claude"),
+            seat("lead", "repo_lead", "codex"),
+        ],
+        deliveries: vec![unread, delivery("lead", 7, 190)],
+        requests: vec![RequestFact {
+            context: "t".into(),
+            request: "q1".into(),
+            callback: "other".into(),
+            owner_is_user: true,
+            owner_member: None,
+            created_wall_ms: 150,
+            answered_wall_ms: None,
+            withdrawn: false,
+            withdrawn_wall_ms: None,
+        }],
+        wakes: vec![
+            WakeFact {
+                context: "t".into(),
+                member: "lead".into(),
+                kind: "codex_queue".into(),
+                failure: Some("timeout".into()),
+                reported_wall_ms: 142,
+            },
+            WakeFact {
+                context: "t".into(),
+                member: "feature".into(),
+                kind: "claude_mod".into(),
+                failure: Some("timeout".into()),
+                reported_wall_ms: 143,
+            },
+        ],
+        work_items: vec![
+            // Blocked since 120, no request: listed.
+            work_item(
+                "feature",
+                "a",
+                vec![
+                    registered(100),
+                    revision(
+                        120,
+                        &["blocked_operation"],
+                        Some("implementing"),
+                        Some(false),
+                        Some(true),
+                    ),
+                ],
+            ),
+            // Blocked with an open request to the user: explained.
+            work_item(
+                "other",
+                "b",
+                vec![
+                    registered(100),
+                    revision(
+                        120,
+                        &["blocked_operation"],
+                        Some("implementing"),
+                        Some(false),
+                        Some(true),
+                    ),
+                ],
+            ),
+            // Quiet since 110 with nothing open for its owner: stale.
+            work_item(
+                "feature",
+                "c",
+                vec![
+                    registered(100),
+                    revision(
+                        110,
+                        &["stage"],
+                        Some("implementing"),
+                        Some(false),
+                        Some(false),
+                    ),
+                ],
+            ),
+            // Quiet, but its owner has an undelivered item: explained.
+            work_item(
+                "lead",
+                "d",
+                vec![
+                    registered(100),
+                    revision(
+                        110,
+                        &["stage"],
+                        Some("implementing"),
+                        Some(false),
+                        Some(false),
+                    ),
+                ],
+            ),
+            // Recently revised: not stale.
+            work_item(
+                "feature",
+                "e",
+                vec![
+                    registered(100),
+                    revision(
+                        180,
+                        &["stage"],
+                        Some("implementing"),
+                        Some(false),
+                        Some(false),
+                    ),
+                ],
+            ),
+            // Merged: done, not stale.
+            work_item(
+                "feature",
+                "f",
+                vec![
+                    registered(100),
+                    revision(110, &["stage"], Some("merged"), Some(false), Some(false)),
+                ],
+            ),
+            // Its state at until is not in any record.
+            work_item(
+                "feature",
+                "g",
+                vec![
+                    registered(100),
+                    revision(110, &["stage"], None, None, None),
+                    revision(250, &["stage"], Some("merged"), Some(false), Some(false)),
+                ],
+            ),
+        ],
+        ..Facts::default()
+    };
+    let mut o = String::new();
+    render_progress(
+        &mut o,
+        &facts,
+        Window {
+            from_ms: 100,
+            until_ms: 200,
+        },
+        STALE,
+    );
+    assert_eq!(
+        o,
+        "
+Progress (evidence, not waits; listed after 30 ms)
+  receipt to first CBC activity, actionable items: n=0 no activity by until=0 estimates=0
+  unresponsive seats (an actionable item unreceipted): 1 [t/lead: items=1 oldest=60 ms wake attempts since: accepted=0 failed=1]
+  blocked_operation set, no open request: 1 [t/feature work item a, blocked for 80 ms]
+  quiet work items, no open wait explains it (cause unknown): 1 [t/feature work item c, no revision for 90 ms]
+  work items with no recorded state at until: 1 (left out)
+"
+    );
+}

@@ -52,15 +52,17 @@ fn each_cause_states_whether_the_records_carry_it() {
             WaitCause::User | WaitCause::ChapterMaster | WaitCause::Delivery => {
                 assert_eq!(derivation, Derivation::Known, "{cause:?}")
             }
-            // C2: B1's activity facts give receipt-to-first-activity; whether anything else
-            // blocked the member still needs holds (#114).
-            WaitCause::HumanReview | WaitCause::Primarch | WaitCause::ReadyIdle => {
+            // HumanReview runs from the member's own ready_to_merge with HITL, not a PR check;
+            // the Primarch still needs holds (#114).
+            WaitCause::HumanReview | WaitCause::Primarch => {
                 assert!(
                     matches!(derivation, Derivation::Partial { .. }),
                     "{cause:?}"
                 )
             }
-            WaitCause::Resource | WaitCause::Ci => {
+            // A receipt followed by no CBC activity looks the same whether the member is coding
+            // or idle: only host turn facts can tell.
+            WaitCause::Resource | WaitCause::Ci | WaitCause::ReadyIdle => {
                 assert!(
                     matches!(derivation, Derivation::Unknown { .. }),
                     "{cause:?}"

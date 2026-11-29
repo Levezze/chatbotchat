@@ -124,6 +124,10 @@ enum Command {
         /// A sampler file for the Cost section; repeat it for each run (normal, then debug).
         #[arg(long)]
         samples: Vec<PathBuf>,
+        /// Minutes a seat may leave an actionable item unreceipted, or a work item go without a
+        /// revision, before the report lists it.
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
+        stale_after: u32,
     },
     /// Trial record (C3): samples the candidate's processes and disk every interval into a new
     /// file under the root's samples directory, until stopped. Stores no command line.
@@ -238,6 +242,7 @@ async fn main() -> anyhow::Result<()> {
             until,
             tally,
             samples,
+            stale_after,
         } => {
             protected_dbs.push(protected_db);
             let sandbox = cbc_candidate::Sandbox::inspect(&root, &protected_dbs)?;
@@ -279,6 +284,7 @@ async fn main() -> anyhow::Result<()> {
                     samples: &samples_input,
                     from_ms: from,
                     until_ms: until,
+                    stale_after_ms: i64::from(stale_after) * 60_000,
                 },
             )
             .await?;

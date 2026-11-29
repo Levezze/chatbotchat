@@ -204,35 +204,68 @@ pub(crate) fn waits(facts: &Facts, window: Window) -> Vec<WaitInterval> {
             end,
         );
     }
-    // A notice replaced at an unknown time has no known end: left out and counted.
-    for delivery in facts.deliveries.iter().filter(|d| !window.undated(d)) {
-        let seat = seat_id(&delivery.context, &delivery.member);
-        let id = format!("item {}", delivery.sequence);
+    // Only what asks the member to act is waited on. Notices, the only items ever superseded,
+    // only inform. A receipt ends the wait and opens none: what the member does next is not in
+    // the records (ready but idle needs host turn facts).
+    for delivery in facts.deliveries.iter().filter(|d| d.actionable) {
         push(
-            seat.clone(),
+            seat_id(&delivery.context, &delivery.member),
             Some(WaitCause::Delivery),
-            id.clone(),
+            format!("item {}", delivery.sequence),
             delivery.committed.wall_ms,
-            match (&delivery.receipted, delivery.superseded) {
-                (Some(receipted), _) => Some(receipted.wall_ms),
-                (None, Superseded::At(at)) => Some(at),
-                (None, _) => None,
-            },
+            delivery.receipted.as_ref().map(|s| s.wall_ms),
         );
-        if let Some(receipted) = window.seen(&delivery.receipted) {
-            push(
-                seat,
-                Some(WaitCause::ReadyIdle),
-                id,
-                receipted.wall_ms,
-                delivery.active.as_ref().map(|s| s.wall_ms),
-            );
+    }
+    // Ready to merge with HITL on: the owner waits on a human until the stage or the flag
+    // changes. A revision whose stage or flag no record gives ends the wait; it is counted apart.
+    for item in &facts.work_items {
+        let seat = seat_id(&item.context, &item.owner);
+        let id = format!("work item {}", item.item);
+        let mut start = None;
+        for revision in &item.revisions {
+            let state = &revision.state;
+            let reviewing =
+                state.stage.as_deref() == Some("ready_to_merge") && state.hitl == Some(true);
+            match (start, reviewing) {
+                (None, true) => start = Some(revision.at_wall_ms),
+                (Some(from), false) => {
+                    let cause = Some(WaitCause::HumanReview);
+                    push(
+                        seat.clone(),
+                        cause,
+                        id.clone(),
+                        from,
+                        Some(revision.at_wall_ms),
+                    );
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(from) = start {
+            push(seat, Some(WaitCause::HumanReview), id, from, None);
         }
     }
     waits.sort_by(|a, b| {
         (&a.seat, a.cause, a.start_ms, &a.id).cmp(&(&b.seat, b.cause, b.start_ms, &b.id))
     });
     waits
+}
+
+/// Spans of work item revisions, in the window, whose stage or HITL flag no record gives: left
+/// out of human review.
+pub(super) fn unrecorded_review_spans(facts: &Facts, window: Window) -> usize {
+    let mut count = 0;
+    for item in &facts.work_items {
+        for (i, revision) in item.revisions.iter().enumerate() {
+            let end = item.revisions.get(i + 1).map(|r| r.at_wall_ms);
+            let unknown = revision.state.stage.is_none() || revision.state.hitl.is_none();
+            if unknown && clip(window, revision.at_wall_ms, end).is_some() {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 pub(super) fn cause_label(cause: Option<WaitCause>) -> &'static str {
@@ -311,6 +344,9 @@ pub struct ReportArgs<'a> {
     pub samples: &'a [(&'a str, &'a [u8])],
     pub from_ms: Option<i64>,
     pub until_ms: Option<i64>,
+    /// How long a seat may go without receipting an actionable item, or a work item without a
+    /// revision, before the report lists it.
+    pub stale_after_ms: i64,
 }
 
 /// The `report` command. Verifies the baseline snapshot against the manifest, fixes the window
@@ -383,5 +419,13 @@ pub async fn report(sandbox: &Sandbox, args: ReportArgs<'_>) -> Result<String> {
         end_name: file_name(args.end),
         end_sha256: sha256_file(args.end)?,
     };
-    Ok(render(&header, &facts, tally.as_ref(), &samples, window))
+    ensure!(args.stale_after_ms > 0, "stale-after must be positive");
+    Ok(render(
+        &header,
+        &facts,
+        tally.as_ref(),
+        &samples,
+        window,
+        args.stale_after_ms,
+    ))
 }

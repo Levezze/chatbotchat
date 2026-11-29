@@ -26,6 +26,10 @@ pub(crate) struct Delivery {
     pub context: String,
     pub member: String,
     pub sequence: i64,
+    /// Something the member is asked to act on: a participant message, or a request opened to
+    /// it or answered for it. Notices, introductions, closures, work events and withdrawals
+    /// only inform.
+    pub actionable: bool,
     pub committed: Stamp,
     pub offered: Option<Stamp>,
     pub receipted: Option<Stamp>,
@@ -78,6 +82,8 @@ pub(crate) struct BindingFact {
 
 #[derive(Debug, Clone)]
 pub(crate) struct WakeFact {
+    pub context: String,
+    pub member: String,
     pub kind: String,
     pub failure: Option<String>,
     pub reported_wall_ms: i64,
@@ -134,6 +140,82 @@ pub(super) fn merge_revision(body: &str) -> Option<i64> {
     (moved && event["stage"] == "merged").then(|| event["revision"].as_i64())?
 }
 
+/// A work item's fields as they stood after one revision. None where no record gives the value.
+/// `blocked` says only whether `blocked_operation` was set, never what it said.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ItemState {
+    pub stage: Option<String>,
+    pub hitl: Option<bool>,
+    pub blocked: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RevisionFact {
+    pub at_wall_ms: i64,
+    /// The fields this revision changed, as recorded (`registered` for the first).
+    pub changed: Vec<String>,
+    pub state: ItemState,
+}
+
+/// One work item and its revisions, in order. Its owner is fixed at registration.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkItemFact {
+    pub context: String,
+    pub item: String,
+    pub owner: String,
+    pub revisions: Vec<RevisionFact>,
+}
+
+impl WorkItemFact {
+    /// The latest revision at or before `wall_ms`; None before the item existed.
+    pub(super) fn at(&self, wall_ms: i64) -> Option<&RevisionFact> {
+        self.revisions
+            .iter()
+            .take_while(|r| r.at_wall_ms <= wall_ms)
+            .last()
+    }
+}
+
+/// Revisions record which fields changed, not their values. A value is known where a record
+/// gives it: registration (planning, no HITL, not blocked), a work event's body (stage and
+/// HITL), or the end state, which is the latest revision's. A revision that did not change a
+/// field keeps the value before it, so a known value carries forward and back across revisions
+/// that left that field alone.
+pub(super) fn fill_states(revisions: &mut [RevisionFact]) {
+    fn fill<T: Clone>(
+        revisions: &mut [RevisionFact],
+        name: &str,
+        get: fn(&mut ItemState) -> &mut Option<T>,
+    ) {
+        let kept = |r: &RevisionFact| !r.changed.iter().any(|c| c == name);
+        for i in 1..revisions.len() {
+            if kept(&revisions[i]) && get(&mut revisions[i].state).is_none() {
+                let value = get(&mut revisions[i - 1].state).clone();
+                *get(&mut revisions[i].state) = value;
+            }
+        }
+        for i in (1..revisions.len()).rev() {
+            if kept(&revisions[i]) && get(&mut revisions[i - 1].state).is_none() {
+                let value = get(&mut revisions[i].state).clone();
+                *get(&mut revisions[i - 1].state) = value;
+            }
+        }
+    }
+    fill(revisions, "stage", |s| &mut s.stage);
+    fill(revisions, "hitl", |s| &mut s.hitl);
+    fill(revisions, "blocked_operation", |s| &mut s.blocked);
+}
+
+/// The revision, stage and HITL flag a work event or snapshot body carries.
+pub(super) fn event_state(body: &str) -> Option<(i64, String, bool)> {
+    let event: Value = serde_json::from_str(body).ok()?;
+    Some((
+        event["revision"].as_i64()?,
+        event["stage"].as_str()?.to_owned(),
+        event["hitl"].as_bool()?,
+    ))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SentFact {
     pub context: String,
@@ -154,6 +236,7 @@ pub(crate) struct Facts {
     pub sent: Vec<SentFact>,
     /// When each work item revision that moved its item to `merged` was first committed.
     pub merges: Vec<i64>,
+    pub work_items: Vec<WorkItemFact>,
 }
 
 pub(super) fn stamp(row: &sqlx::sqlite::SqliteRow, prefix: &str) -> Result<Option<Stamp>> {
@@ -179,6 +262,9 @@ impl Facts {
         };
         for row in sqlx::query(
             "SELECT f.context_id, r.member_id, r.sequence,
+                    f.item_class = 'participant'
+                      OR (f.item_class = 'request_event'
+                          AND re.event IN ('opened','answered')) AS actionable,
                     f.committed_instance, f.committed_mono_us, f.committed_wall_ms,
                     r.offered_instance, r.offered_mono_us, r.offered_wall_ms,
                     r.receipted_instance, r.receipted_mono_us, r.receipted_wall_ms,
@@ -202,6 +288,7 @@ impl Facts {
                         AND b.member_id = r.member_id AND b.state = 'pending') AS held_at_end
              FROM candidate_recipient_facts r
              JOIN candidate_item_facts f ON f.sequence = r.sequence
+             LEFT JOIN candidate_request_events re ON re.sequence = r.sequence
              WHERE r.expected = 1
              ORDER BY r.sequence, r.member_id",
         )
@@ -212,6 +299,7 @@ impl Facts {
                 context: row.try_get("context_id")?,
                 member: row.try_get("member_id")?,
                 sequence: row.try_get("sequence")?,
+                actionable: row.try_get("actionable")?,
                 committed: stamp(&row, "committed")?.context("item fact without commit")?,
                 offered: stamp(&row, "offered")?,
                 receipted: stamp(&row, "receipted")?,
@@ -291,13 +379,16 @@ impl Facts {
             });
         }
         for row in sqlx::query(
-            "SELECT kind, failure, reported_wall_ms FROM candidate_wake_attempts
+            "SELECT context_id, member_id, kind, failure, reported_wall_ms
+             FROM candidate_wake_attempts
              ORDER BY attempt_id",
         )
         .fetch_all(pool)
         .await?
         {
             facts.wakes.push(WakeFact {
+                context: row.try_get("context_id")?,
+                member: row.try_get("member_id")?,
                 kind: row.try_get("kind")?,
                 failure: row.try_get("failure")?,
                 reported_wall_ms: row.try_get("reported_wall_ms")?,
@@ -354,6 +445,8 @@ impl Facts {
         }
         // One revision emits an event per report room; the first commit stands for it.
         let mut merges: BTreeMap<(String, String, i64), i64> = BTreeMap::new();
+        // Stage and HITL after each revision, from the events that carry them.
+        let mut carried: BTreeMap<(String, String, i64), (String, bool)> = BTreeMap::new();
         for row in sqlx::query(
             "SELECT e.context_id, e.item_id, i.body, f.committed_wall_ms
              FROM candidate_work_events e
@@ -365,6 +458,16 @@ impl Facts {
         .await?
         {
             let body: String = row.try_get("body")?;
+            if let Some((revision, stage, hitl)) = event_state(&body) {
+                carried.insert(
+                    (
+                        row.try_get("context_id")?,
+                        row.try_get("item_id")?,
+                        revision,
+                    ),
+                    (stage, hitl),
+                );
+            }
             if let Some(revision) = merge_revision(&body) {
                 let wall_ms: i64 = row.try_get("committed_wall_ms")?;
                 merges
@@ -378,6 +481,71 @@ impl Facts {
             }
         }
         facts.merges = merges.into_values().collect();
+        let mut items: BTreeMap<(String, String), (WorkItemFact, i64, ItemState)> = BTreeMap::new();
+        for row in sqlx::query(
+            // Whether blocked_operation is set, never its text: the report is public.
+            "SELECT context_id, item_id, owner_member, stage, hitl,
+                    blocked_operation IS NOT NULL AS blocked, revision
+             FROM candidate_work_items ORDER BY context_id, item_id",
+        )
+        .fetch_all(pool)
+        .await?
+        {
+            let key: (String, String) = (row.try_get("context_id")?, row.try_get("item_id")?);
+            let item = WorkItemFact {
+                context: key.0.clone(),
+                item: key.1.clone(),
+                owner: row.try_get("owner_member")?,
+                revisions: Vec::new(),
+            };
+            let end = ItemState {
+                stage: Some(row.try_get("stage")?),
+                hitl: Some(row.try_get::<i64, _>("hitl")? != 0),
+                blocked: Some(row.try_get("blocked")?),
+            };
+            items.insert(key, (item, row.try_get("revision")?, end));
+        }
+        for row in sqlx::query(
+            "SELECT context_id, item_id, revision, changed, at_wall_ms
+             FROM candidate_work_revisions ORDER BY context_id, item_id, revision",
+        )
+        .fetch_all(pool)
+        .await?
+        {
+            let key: (String, String) = (row.try_get("context_id")?, row.try_get("item_id")?);
+            let Some((item, latest, end)) = items.get_mut(&key) else {
+                continue;
+            };
+            let revision: i64 = row.try_get("revision")?;
+            let changed: Vec<String> = serde_json::from_str(&row.try_get::<String, _>("changed")?)?;
+            let state = if revision == *latest {
+                end.clone()
+            } else if changed.iter().any(|c| c == "registered") {
+                ItemState {
+                    stage: Some("planning".into()),
+                    hitl: Some(false),
+                    blocked: Some(false),
+                }
+            } else {
+                match carried.get(&(key.0.clone(), key.1.clone(), revision)) {
+                    Some((stage, hitl)) => ItemState {
+                        stage: Some(stage.clone()),
+                        hitl: Some(*hitl),
+                        blocked: None,
+                    },
+                    None => ItemState::default(),
+                }
+            };
+            item.revisions.push(RevisionFact {
+                at_wall_ms: row.try_get("at_wall_ms")?,
+                changed,
+                state,
+            });
+        }
+        for (mut item, _, _) in items.into_values() {
+            fill_states(&mut item.revisions);
+            facts.work_items.push(item);
+        }
         Ok(facts)
     }
 }

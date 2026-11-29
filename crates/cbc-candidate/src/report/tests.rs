@@ -37,6 +37,7 @@ fn delivery(member: &str, sequence: i64, committed: i64) -> Delivery {
         context: "t".into(),
         member: member.into(),
         sequence,
+        actionable: true,
         committed: at("a", committed),
         offered: None,
         receipted: None,
@@ -81,8 +82,9 @@ fn clipping_keeps_only_the_window() {
     assert_eq!(clip(w, 200, Some(200)), Some((200, 200, false)));
 }
 
-/// State at `until` comes from timestamps: an answer after `until` leaves the request open,
-/// a receipt after `until` leaves the item pending and opens no ready-idle wait.
+/// State at `until` comes from timestamps: an answer after `until` leaves the request open, and
+/// a receipt after `until` leaves the item pending. A receipt opens no wait: what the member does
+/// next (coding, or nothing) is not in the records.
 #[test]
 fn waits_take_state_at_until_from_timestamps() {
     let mut d = delivery("feature", 5, 120);
@@ -152,7 +154,6 @@ fn waits_take_state_at_until_from_timestamps() {
         vec![
             (Some(WaitCause::Primarch), 60, false),
             (Some(WaitCause::Delivery), 60, false),
-            (Some(WaitCause::ReadyIdle), 10, false),
         ]
     );
 }
@@ -200,6 +201,8 @@ fn latency_prefers_monotonic_time() {
     assert_eq!(at("a", 1).until(&at("b", 41)), (40, true));
 }
 
+const STALE: i64 = 30;
+
 fn header() -> Header {
     Header {
         trial: 1,
@@ -236,16 +239,22 @@ fn the_report_is_the_section_8_template_in_order() {
         deliveries: vec![first, second, third],
         wakes: vec![
             WakeFact {
+                context: "t".into(),
+                member: "feature".into(),
                 kind: "claude_channel".into(),
                 failure: None,
                 reported_wall_ms: 128,
             },
             WakeFact {
+                context: "t".into(),
+                member: "lead".into(),
                 kind: "codex_queue".into(),
                 failure: Some("timeout".into()),
                 reported_wall_ms: 142,
             },
             WakeFact {
+                context: "t".into(),
+                member: "lead".into(),
                 kind: "codex_queue".into(),
                 failure: None,
                 reported_wall_ms: 999,
@@ -290,6 +299,21 @@ fn the_report_is_the_section_8_template_in_order() {
             wall_ms: 150,
         }],
         merges: vec![170, 250],
+        work_items: vec![work_item(
+            "feature",
+            "w",
+            vec![
+                registered(105),
+                revision(110, &["stage"], Some("ready_to_merge"), Some(false), None),
+                revision(
+                    115,
+                    &["hitl"],
+                    Some("ready_to_merge"),
+                    Some(true),
+                    Some(false),
+                ),
+            ],
+        )],
         ..Facts::default()
     };
     let tally = Tally::parse(
@@ -302,7 +326,7 @@ fn the_report_is_the_section_8_template_in_order() {
         from_ms: 100,
         until_ms: 200,
     };
-    let text = render(&header(), &facts, Some(&tally), &[], window);
+    let text = render(&header(), &facts, Some(&tally), &[], window, STALE);
     let expected = format!(
         "Trial 1 — build abc — result: missing (recorded by the trial manager)
 Window: 100 .. 200 wall ms (100 ms)
@@ -315,19 +339,25 @@ Samples: missing (no sampler file given)
 Phase 1: missing (judged by the trial manager against protocol section 4)
 
 Waits (wall time, clipped to the window)
+  t/feature — waiting on human review, by policy: count=1 open=1 sum=85 ms n=1 median=85 p90=85 max=85 share=85.0%
   t/feature — waiting on delivery: count=1 open=0 sum=10 ms n=1 median=10 p90=10 max=10 share=10.0%
-  t/feature — ready but idle: count=1 open=0 sum=20 ms n=1 median=20 p90=20 max=20 share=20.0%
   t/lead — waiting on delivery: count=2 open=2 sum=110 ms n=2 median=50 p90=60 max=60 share=60.0%
-  waiting on human review, by policy: partial — a PR observation saying the PR is ready (the HITL flag exists)
+  waiting on human review, by policy: partial — PR observations: the wait runs from the member's own ready_to_merge with HITL on, not from a PR check
   waiting on the Primarch: partial — holds (#114); open requests to the Primarch are derived
   waiting on a resource: missing (holds on named resources (#114))
   waiting on CI: missing (PR observations with check state on the current head)
-  ready but idle: partial — holds (#114): receipt to first activity is derived, not whether anything else blocked the member
+  ready but idle: missing (host turn facts: whether the host was idle or mid-turn after a receipt)
   Ten longest:
+    85 ms — t/feature — waiting on human review, by policy — work item w — +15 ms .. +100 ms (open at until)
     60 ms — t/lead — waiting on delivery — item 6 — +40 ms .. +100 ms (open at until)
     50 ms — t/lead — waiting on delivery — item 7 — +50 ms .. +100 ms (open at until)
-    20 ms — t/feature — ready but idle — item 5 — +30 ms .. +50 ms
     10 ms — t/feature — waiting on delivery — item 5 — +20 ms .. +30 ms
+
+Progress (evidence, not waits; listed after 30 ms)
+  receipt to first CBC activity, actionable items: n=1 median=20 p90=20 max=20 no activity by until=0 estimates=1
+  unresponsive seats (an actionable item unreceipted): 1 [t/lead: items=2 oldest=60 ms wake attempts since: accepted=0 failed=1]
+  blocked_operation set, no open request: 0
+  quiet work items, no open wait explains it (cause unknown): 0
 
 Approval prompts (per session × kind)
   t/feature: cbc=0 native_setup=2 native_refusal=missing (not in the tally) other=missing (not in the tally)
@@ -374,7 +404,10 @@ Changes for the next trial: missing (written by the trial manager)
         tally_sha = tally.sha256
     );
     assert_eq!(text, expected);
-    assert_eq!(render(&header(), &facts, Some(&tally), &[], window), text);
+    assert_eq!(
+        render(&header(), &facts, Some(&tally), &[], window, STALE),
+        text
+    );
 }
 
 #[test]
@@ -655,14 +688,17 @@ fn a_notice_is_superseded_when_replaced_unless_offered_first() {
     // In the report: both were replaced at 130, so both are pending before it. After it the dated
     // one is superseded, and the undated one is left out of pending and the waits and counted on
     // its own: it was dropped at some point after 130, and no record says when.
+    // Notices only inform: they are counted as delivered or not, and never waited on.
     let facts = Facts {
         deliveries: vec![
             Delivery {
                 superseded: Superseded::At(130),
+                actionable: false,
                 ..unread
             },
             Delivery {
                 superseded: Superseded::Undated { after: 130 },
+                actionable: false,
                 ..offered
             },
         ],
@@ -688,7 +724,7 @@ fn a_notice_is_superseded_when_replaced_unless_offered_first() {
         "{early}"
     );
     assert!(!early.contains("unknown time"), "{early}");
-    assert_eq!(open, 2);
+    assert_eq!(open, 0);
     let (late, open) = cut(200);
     assert!(late.contains("receipted=0 superseded=1 "), "{late}");
     assert!(
@@ -736,3 +772,45 @@ fn duplicate_peer_rooms_count_every_extra_chain_head() {
         "{o}"
     );
 }
+
+fn revision(
+    at_wall_ms: i64,
+    changed: &[&str],
+    stage: Option<&str>,
+    hitl: Option<bool>,
+    blocked: Option<bool>,
+) -> RevisionFact {
+    RevisionFact {
+        at_wall_ms,
+        changed: changed.iter().map(|c| (*c).to_owned()).collect(),
+        state: ItemState {
+            stage: stage.map(str::to_owned),
+            hitl,
+            blocked,
+        },
+    }
+}
+
+/// As loaded: a field a revision did not change is carried from its neighbours.
+fn work_item(owner: &str, item: &str, mut revisions: Vec<RevisionFact>) -> WorkItemFact {
+    fill_states(&mut revisions);
+    WorkItemFact {
+        context: "t".into(),
+        item: item.into(),
+        owner: owner.into(),
+        revisions,
+    }
+}
+
+fn registered(at_wall_ms: i64) -> RevisionFact {
+    revision(
+        at_wall_ms,
+        &["registered"],
+        Some("planning"),
+        Some(false),
+        Some(false),
+    )
+}
+
+/// Actionable deliveries, work item state, human review and the progress evidence.
+mod work_items;
