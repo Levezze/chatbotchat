@@ -230,3 +230,24 @@ Questions:
 2. Can Gemini on T3 Code run a background command that wakes it, as Claude Code does?
 3. Is one harness-neutral skill with generated wait sections the right shape, or does any target
    need its own skill?
+
+## 8. Report and liveness follow-ups (added 2026-11-29)
+
+The trial report now waits only on actionable items, derives human review from the HITL flag, and
+lists progress evidence apart from the waits. What it can't do yet:
+
+- **Host turn facts.** Record, per seat, whether the host was idle or mid-turn after a receipt.
+  Until then ready but idle is reported as unknown, and receipt to first CBC activity is listed as
+  evidence only.
+- **Codex mid-turn steering.** A message that arrives while a Codex turn is running reaches it only
+  after the turn ends. A stop order from the Primarch should reach a running turn.
+- **Receipt semantics.** `ActedOn` is declared but never recorded. Decide what a receipt means
+  (offered, read or acted on) and record the step that is missing.
+- **A Codex turn signal.** Derive whether a Codex thread is mid-turn from its thread history, as an
+  input to host turn facts.
+- **Live unresponsive seats, pushed to the user.** The report's unresponsive-seat line is after the
+  fact. The core should show the same rule live on the dashboard (an actionable item unreceipted
+  past the threshold, wake attempts failing, a request received and left unanswered) and push an
+  alert to the user, because the system will run on a machine nobody watches. The alert channel is
+  open. Idleness alone is not an alert: a seat with nothing owed to anyone is fine.
+
