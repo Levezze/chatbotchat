@@ -232,16 +232,26 @@ fn listed(entries: &[String]) -> String {
     }
 }
 
-/// Whether the member has a request of its own still open at `until`. A withdrawal with no
-/// recorded time cannot be placed, so it does not count as open.
-fn has_open_request(facts: &Facts, context: &str, member: &str, until_ms: i64) -> bool {
+/// Whether the member may have a request of its own open at `until`. It stays open until the
+/// owner answers: a relay ends the asker's wait, not the request. A withdrawal no record dates
+/// may not have happened by `until`, so it leaves the request possibly open.
+fn may_have_open_request(facts: &Facts, context: &str, member: &str, until_ms: i64) -> bool {
     facts.requests.iter().any(|r| {
         r.context == context
             && r.callback == member
             && r.created_wall_ms <= until_ms
-            && !untimed(r)
-            && r.answered_wall_ms.is_none_or(|t| t > until_ms)
+            && r.resolved_wall_ms.is_none_or(|t| t > until_ms)
             && r.withdrawn_wall_ms.is_none_or(|t| t > until_ms)
+    })
+}
+
+/// Retired by `until`: the seat can no longer receipt anything.
+fn retired(facts: &Facts, context: &str, member: &str, until_ms: i64) -> bool {
+    facts.identity.iter().any(|e| {
+        e.context == context
+            && e.member == member
+            && e.kind == "retired"
+            && e.at_wall_ms <= until_ms
     })
 }
 
@@ -254,18 +264,17 @@ pub(super) fn render_progress(o: &mut String, facts: &Facts, window: Window, sta
         "\nProgress (evidence, not waits; listed after {stale_after_ms} ms)"
     );
 
-    // Receipt to the member's next CBC activity. Not a wait: a member coding after a receipt
-    // makes no CBC activity either.
+    // Receipt to the member's next CBC activity, for receipts in the window. Not a wait: a
+    // member coding after a receipt makes no CBC activity either.
     let mut values = Vec::new();
     let (mut silent, mut estimates) = (0, 0);
-    for delivery in facts
-        .deliveries
-        .iter()
-        .filter(|d| d.actionable && window.holds(d.committed.wall_ms))
-    {
+    for delivery in facts.deliveries.iter().filter(|d| d.actionable) {
         let Some(receipted) = window.seen(&delivery.receipted) else {
             continue;
         };
+        if !window.holds(receipted.wall_ms) {
+            continue;
+        }
         match window.seen(&delivery.active) {
             Some(active) => {
                 let (ms, estimate) = receipted.until(active);
@@ -290,6 +299,7 @@ pub(super) fn render_progress(o: &mut String, facts: &Facts, window: Window, sta
         if committed <= until
             && window.seen(&delivery.receipted).is_none()
             && until - committed > stale_after_ms
+            && !retired(facts, &delivery.context, &delivery.member, until)
         {
             unresponsive
                 .entry(seat_id(&delivery.context, &delivery.member))
@@ -305,7 +315,7 @@ pub(super) fn render_progress(o: &mut String, facts: &Facts, window: Window, sta
             for wake in facts.wakes.iter().filter(|w| {
                 &w.context == context
                     && &w.member == member
-                    && (oldest..=until).contains(&w.reported_wall_ms)
+                    && (oldest..=until).contains(&w.attempt_wall_ms)
             }) {
                 match wake.failure {
                     None => accepted += 1,
@@ -352,19 +362,24 @@ pub(super) fn render_progress(o: &mut String, facts: &Facts, window: Window, sta
             item.item
         );
         if is_blocked {
-            if !has_open_request(facts, &item.context, &item.owner, until) {
-                // Since the first of the revisions that kept it blocked up to `until`.
-                let since = item
+            if !may_have_open_request(facts, &item.context, &item.owner, until) {
+                // Since the first of the revisions that kept it blocked up to `until`. Exact
+                // only if the revision before that one is known to be unblocked.
+                let seen: Vec<_> = item
                     .revisions
                     .iter()
                     .take_while(|r| r.at_wall_ms <= until)
-                    .collect::<Vec<_>>()
+                    .collect();
+                let run = seen
                     .iter()
                     .rev()
                     .take_while(|r| r.state.blocked == Some(true))
-                    .last()
-                    .map_or(current.at_wall_ms, |r| r.at_wall_ms);
-                blocked.push(format!("{label}, blocked for {} ms", until - since));
+                    .count();
+                let first = seen.len() - run;
+                let since = seen.get(first).map_or(current.at_wall_ms, |r| r.at_wall_ms);
+                let exact = first == 0 || seen[first - 1].state.blocked == Some(false);
+                let bound = if exact { "" } else { "at least " };
+                blocked.push(format!("{label}, blocked for {bound}{} ms", until - since));
             }
         } else if until - current.at_wall_ms > stale_after_ms
             && !open_waits.contains(&seat_id(&item.context, &item.owner))

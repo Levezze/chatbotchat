@@ -60,6 +60,9 @@ pub(crate) struct RequestFact {
     pub owner_member: Option<String>,
     pub created_wall_ms: i64,
     pub answered_wall_ms: Option<i64>,
+    /// The first answer from the owner itself. A relay ends the asker's wait but leaves the
+    /// request open for the owner's answer.
+    pub resolved_wall_ms: Option<i64>,
     /// Withdrawn by the end snapshot. With no time it cannot be placed: left out and counted.
     pub withdrawn: bool,
     pub withdrawn_wall_ms: Option<i64>,
@@ -87,6 +90,8 @@ pub(crate) struct WakeFact {
     pub kind: String,
     pub failure: Option<String>,
     pub reported_wall_ms: i64,
+    /// When the driver made the attempt; its report may arrive later.
+    pub attempt_wall_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -178,32 +183,66 @@ impl WorkItemFact {
 
 /// Revisions record which fields changed, not their values. A value is known where a record
 /// gives it: registration (planning, no HITL, not blocked), a work event's body (stage and
-/// HITL), or the end state, which is the latest revision's. A revision that did not change a
-/// field keeps the value before it, so a known value carries forward and back across revisions
-/// that left that field alone.
+/// HITL), or the end state, which is the latest revision's. From there values are replayed
+/// across the revisions, both ways, until nothing more follows:
+/// - a revision that left a field alone kept the value before it;
+/// - HITL is written only when it differs, so a revision that names it flipped it;
+/// - `blocked_operation` is written only when it differs: naming it after unset means it was
+///   set, and naming it when it ends unset means it was set before. From set to set it may be
+///   new text, so nothing follows.
 pub(super) fn fill_states(revisions: &mut [RevisionFact]) {
+    /// `after` gives the value following a revision that changed the field, from the value
+    /// before it; `before` the reverse.
     fn fill<T: Clone>(
         revisions: &mut [RevisionFact],
         name: &str,
         get: fn(&mut ItemState) -> &mut Option<T>,
+        after: fn(&T) -> Option<T>,
+        before: fn(&T) -> Option<T>,
     ) {
-        let kept = |r: &RevisionFact| !r.changed.iter().any(|c| c == name);
-        for i in 1..revisions.len() {
-            if kept(&revisions[i]) && get(&mut revisions[i].state).is_none() {
-                let value = get(&mut revisions[i - 1].state).clone();
-                *get(&mut revisions[i].state) = value;
+        loop {
+            let mut learned = false;
+            for i in 1..revisions.len() {
+                let changed = revisions[i].changed.iter().any(|c| c == name);
+                let earlier = get(&mut revisions[i - 1].state).clone();
+                let later = get(&mut revisions[i].state).clone();
+                let (to_later, to_earlier) = if changed {
+                    (
+                        earlier.as_ref().and_then(after),
+                        later.as_ref().and_then(before),
+                    )
+                } else {
+                    (earlier.clone(), later.clone())
+                };
+                if later.is_none() && to_later.is_some() {
+                    *get(&mut revisions[i].state) = to_later;
+                    learned = true;
+                }
+                if earlier.is_none() && to_earlier.is_some() {
+                    *get(&mut revisions[i - 1].state) = to_earlier;
+                    learned = true;
+                }
             }
-        }
-        for i in (1..revisions.len()).rev() {
-            if kept(&revisions[i]) && get(&mut revisions[i - 1].state).is_none() {
-                let value = get(&mut revisions[i].state).clone();
-                *get(&mut revisions[i - 1].state) = value;
+            if !learned {
+                break;
             }
         }
     }
-    fill(revisions, "stage", |s| &mut s.stage);
-    fill(revisions, "hitl", |s| &mut s.hitl);
-    fill(revisions, "blocked_operation", |s| &mut s.blocked);
+    fill(revisions, "stage", |s| &mut s.stage, |_| None, |_| None);
+    fill(
+        revisions,
+        "hitl",
+        |s| &mut s.hitl,
+        |v| Some(!v),
+        |v| Some(!v),
+    );
+    fill(
+        revisions,
+        "blocked_operation",
+        |s| &mut s.blocked,
+        |set| (!set).then_some(true),
+        |set| (!set).then_some(true),
+    );
 }
 
 /// The revision, stage and HITL flag a work event or snapshot body carries.
@@ -319,7 +358,11 @@ impl Facts {
                     q.created_wall_ms, q.state = 'withdrawn' AS withdrawn, q.withdrawn_wall_ms,
                     (SELECT min(a.at_wall_ms) FROM candidate_request_answers a
                       WHERE a.context_id = q.context_id AND a.request_id = q.request_id)
-                      AS answered_wall_ms
+                      AS answered_wall_ms,
+                    (SELECT min(a.at_wall_ms) FROM candidate_request_answers a
+                      WHERE a.context_id = q.context_id AND a.request_id = q.request_id
+                        AND a.channel <> 'relayed')
+                      AS resolved_wall_ms
              FROM candidate_requests q
              ORDER BY q.context_id, q.request_id",
         )
@@ -334,6 +377,7 @@ impl Facts {
                 owner_member: row.try_get("owner_member")?,
                 created_wall_ms: row.try_get("created_wall_ms")?,
                 answered_wall_ms: row.try_get("answered_wall_ms")?,
+                resolved_wall_ms: row.try_get("resolved_wall_ms")?,
                 withdrawn: row.try_get("withdrawn")?,
                 withdrawn_wall_ms: row.try_get("withdrawn_wall_ms")?,
             });
@@ -379,7 +423,8 @@ impl Facts {
             });
         }
         for row in sqlx::query(
-            "SELECT context_id, member_id, kind, failure, reported_wall_ms
+            "SELECT context_id, member_id, kind, failure, reported_wall_ms,
+                    attempt_wall_us / 1000 AS attempt_wall_ms
              FROM candidate_wake_attempts
              ORDER BY attempt_id",
         )
@@ -392,6 +437,7 @@ impl Facts {
                 kind: row.try_get("kind")?,
                 failure: row.try_get("failure")?,
                 reported_wall_ms: row.try_get("reported_wall_ms")?,
+                attempt_wall_ms: row.try_get("attempt_wall_ms")?,
             });
         }
         for row in sqlx::query(

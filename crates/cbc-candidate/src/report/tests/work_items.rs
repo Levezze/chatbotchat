@@ -162,6 +162,7 @@ fn progress_lists_what_stopped_with_nothing_recorded_to_explain_it() {
             owner_member: None,
             created_wall_ms: 150,
             answered_wall_ms: None,
+            resolved_wall_ms: None,
             withdrawn: false,
             withdrawn_wall_ms: None,
         }],
@@ -172,6 +173,7 @@ fn progress_lists_what_stopped_with_nothing_recorded_to_explain_it() {
                 kind: "codex_queue".into(),
                 failure: Some("timeout".into()),
                 reported_wall_ms: 142,
+                attempt_wall_ms: 142,
             },
             WakeFact {
                 context: "t".into(),
@@ -179,6 +181,7 @@ fn progress_lists_what_stopped_with_nothing_recorded_to_explain_it() {
                 kind: "claude_mod".into(),
                 failure: Some("timeout".into()),
                 reported_wall_ms: 143,
+                attempt_wall_ms: 143,
             },
         ],
         work_items: vec![
@@ -299,5 +302,259 @@ Progress (evidence, not waits; listed after 30 ms)
   quiet work items, no open wait explains it (cause unknown): 1 [t/feature work item c, no revision for 90 ms]
   work items with no recorded state at until: 1 (left out)
 "
+    );
+}
+
+fn flags(item: &WorkItemFact) -> Vec<(Option<bool>, Option<bool>)> {
+    item.revisions
+        .iter()
+        .map(|r| (r.state.hitl, r.state.blocked))
+        .collect()
+}
+
+/// HITL is written only when it differs, so a revision that names it flipped it. A revision that
+/// names `blocked_operation` set it if it was unset, and it was set before if it ends unset; a
+/// change from set to set may be new text, so it stays unknown.
+#[test]
+fn flags_are_replayed_from_the_fields_each_revision_changed() {
+    // No report room: no event gives HITL between registration and the end state.
+    let review = work_item(
+        "feature",
+        "w",
+        vec![
+            registered(100),
+            revision(110, &["stage"], None, None, None),
+            revision(120, &["hitl"], None, None, None),
+            revision(
+                130,
+                &["hitl"],
+                Some("ready_to_merge"),
+                Some(false),
+                Some(false),
+            ),
+        ],
+    );
+    assert_eq!(
+        flags(&review),
+        vec![
+            (Some(false), Some(false)),
+            (Some(false), Some(false)),
+            (Some(true), Some(false)),
+            (Some(false), Some(false)),
+        ]
+    );
+    let facts = Facts {
+        seats: vec![seat("feature", "feature_lead", "claude")],
+        work_items: vec![review],
+        ..Facts::default()
+    };
+    let got: Vec<_> = waits(
+        &facts,
+        Window {
+            from_ms: 100,
+            until_ms: 200,
+        },
+    )
+    .into_iter()
+    .map(|w| (w.cause, w.start_ms, w.end_ms))
+    .collect();
+    assert_eq!(got, vec![(Some(WaitCause::HumanReview), 120, 130)]);
+
+    let blocked = work_item(
+        "feature",
+        "b",
+        vec![
+            registered(100),
+            revision(110, &["blocked_operation"], None, None, None),
+            revision(120, &["blocked_operation"], None, None, None),
+            revision(
+                130,
+                &["stage"],
+                Some("implementing"),
+                Some(false),
+                Some(false),
+            ),
+        ],
+    );
+    assert_eq!(
+        flags(&blocked),
+        vec![
+            (Some(false), Some(false)),
+            (Some(false), Some(true)),
+            (Some(false), Some(false)),
+            (Some(false), Some(false)),
+        ]
+    );
+    let reworded = work_item(
+        "feature",
+        "r",
+        vec![
+            registered(100),
+            revision(110, &["blocked_operation"], None, None, None),
+            revision(120, &["blocked_operation"], None, None, None),
+            revision(
+                130,
+                &["blocked_operation"],
+                Some("planning"),
+                Some(false),
+                Some(true),
+            ),
+        ],
+    );
+    assert_eq!(
+        flags(&reworded),
+        vec![
+            (Some(false), Some(false)),
+            (Some(false), Some(true)),
+            (Some(false), None),
+            (Some(false), Some(true)),
+        ]
+    );
+
+    // Blocked since 110, unblocked before it: exact. After an unknown revision: a lower bound.
+    let facts = Facts {
+        seats: vec![seat("feature", "feature_lead", "claude")],
+        work_items: vec![blocked, reworded],
+        ..Facts::default()
+    };
+    let mut o = String::new();
+    render_progress(
+        &mut o,
+        &facts,
+        Window {
+            from_ms: 100,
+            until_ms: 115,
+        },
+        STALE,
+    );
+    assert!(
+        o.contains("no open request: 2 [t/feature work item b, blocked for 5 ms; t/feature work item r, blocked for 5 ms]"),
+        "{o}"
+    );
+    let mut o = String::new();
+    render_progress(
+        &mut o,
+        &facts,
+        Window {
+            from_ms: 100,
+            until_ms: 150,
+        },
+        STALE,
+    );
+    assert!(
+        o.contains("no open request: 1 [t/feature work item r, blocked for at least 20 ms]"),
+        "{o}"
+    );
+}
+
+fn request(callback: &str, id: &str, created: i64) -> RequestFact {
+    RequestFact {
+        context: "t".into(),
+        request: id.into(),
+        callback: callback.into(),
+        owner_is_user: true,
+        owner_member: None,
+        created_wall_ms: created,
+        answered_wall_ms: None,
+        resolved_wall_ms: None,
+        withdrawn: false,
+        withdrawn_wall_ms: None,
+    }
+}
+
+fn wake(member: &str, failure: Option<&str>, attempt: i64, reported: i64) -> WakeFact {
+    WakeFact {
+        context: "t".into(),
+        member: member.into(),
+        kind: "codex_queue".into(),
+        failure: failure.map(str::to_owned),
+        reported_wall_ms: reported,
+        attempt_wall_ms: attempt,
+    }
+}
+
+fn blocked_item(owner: &str, item: &str) -> WorkItemFact {
+    work_item(
+        owner,
+        item,
+        vec![
+            registered(100),
+            revision(
+                120,
+                &["blocked_operation"],
+                Some("implementing"),
+                Some(false),
+                Some(true),
+            ),
+        ],
+    )
+}
+
+/// What the Progress lines take from each record: wakes by when they were attempted, samples by
+/// when the item was receipted, a request open until the owner answers it (a relay leaves it
+/// open; a withdrawal no record dates may not have happened yet), and a retired seat is gone.
+#[test]
+fn progress_reads_each_fact_at_the_time_it_happened() {
+    let mut early = delivery("feature", 8, 90);
+    early.receipted = Some(at("a", 110));
+    early.active = Some(at("a", 130));
+    let mut relayed = request("feature", "q1", 105);
+    relayed.answered_wall_ms = Some(150);
+    let mut withdrawn = request("other", "q2", 105);
+    withdrawn.withdrawn = true;
+    let facts = Facts {
+        seats: vec![
+            seat("feature", "feature_lead", "claude"),
+            seat("other", "feature_lead", "claude"),
+            seat("lead", "repo_lead", "codex"),
+            seat("gone", "feature_lead", "claude"),
+        ],
+        deliveries: vec![early, delivery("gone", 5, 110), delivery("lead", 6, 140)],
+        requests: vec![relayed, withdrawn],
+        wakes: vec![
+            // Attempted before the item, reported after it: not a wake since.
+            wake("lead", Some("timeout"), 130, 145),
+            // Attempted by until, reported after it: a wake since.
+            wake("lead", None, 150, 210),
+        ],
+        identity: vec![IdentityFact {
+            context: "t".into(),
+            member: "gone".into(),
+            kind: "retired".into(),
+            epoch: 1,
+            at_wall_ms: 160,
+        }],
+        work_items: vec![blocked_item("feature", "a"), blocked_item("other", "b")],
+        ..Facts::default()
+    };
+    let progress = |until_ms| {
+        let mut o = String::new();
+        render_progress(
+            &mut o,
+            &facts,
+            Window {
+                from_ms: 100,
+                until_ms,
+            },
+            STALE,
+        );
+        o
+    };
+    let o = progress(200);
+    assert!(
+        o.contains("actionable items: n=1 median=20 "),
+        "committed before the window, receipted in it: {o}"
+    );
+    assert!(
+        o.contains(
+            "unreceipted): 1 [t/lead: items=1 oldest=60 ms wake attempts since: accepted=1 failed=0]"
+        ),
+        "{o}"
+    );
+    assert!(o.contains("no open request: 0\n"), "{o}");
+    let o = progress(150);
+    assert!(
+        o.contains("unreceipted): 1 [t/gone: items=1 oldest=40 ms"),
+        "retired after until: {o}"
     );
 }

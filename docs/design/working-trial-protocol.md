@@ -302,9 +302,9 @@ A wait whose cause can't be derived is reported as `unknown`, never guessed.
 
 Some signs that work stopped have no cause the records can name. The report lists them in their own section, after `--stale-after` (default 30 minutes), and none of them enters a wait sum or a share:
 
-- **Receipt to first CBC activity**, for actionable items. A member coding after a receipt makes no CBC activity either, so this is not ready but idle.
-- **Unresponsive seats:** an actionable item unreceipted for longer than the threshold, with the wake attempts accepted and failed since the oldest one. A crashed host or a turn that never ended looks like this.
-- **Blocked with no open request:** a work item with `blocked_operation` set while its owner has no request open. The blocked text is never printed.
+- **Receipt to first CBC activity**, for actionable items receipted in the window. A member coding after a receipt makes no CBC activity either, so this is not ready but idle.
+- **Unresponsive seats:** an actionable item unreceipted for longer than the threshold, with the wake attempts accepted and failed since the oldest one, by when each was attempted. A crashed host or a turn that never ended looks like this. A retired seat is not listed.
+- **Blocked with no open request:** a work item with `blocked_operation` set while its owner has no request open. A relayed answer leaves a request open, and so does a withdrawal no record dates. The duration is a lower bound ("at least") when the state before the block is unknown. The blocked text is never printed.
 - **Quiet work items:** no revision for longer than the threshold, and no open wait of the owner explains it. The cause is unknown.
 - Work items whose state no record gives are counted and left out.
 

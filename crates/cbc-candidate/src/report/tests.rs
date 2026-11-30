@@ -105,6 +105,7 @@ fn waits_take_state_at_until_from_timestamps() {
             owner_member: Some("lead".into()),
             created_wall_ms: 110,
             answered_wall_ms: Some(170),
+            resolved_wall_ms: Some(170),
             withdrawn: false,
             withdrawn_wall_ms: None,
         }],
@@ -173,6 +174,7 @@ fn a_request_to_an_unclassified_owner_is_unknown_and_the_user_is_known() {
             owner_member: owner.map(str::to_owned),
             created_wall_ms: 0,
             answered_wall_ms: None,
+            resolved_wall_ms: None,
             withdrawn: true,
             withdrawn_wall_ms: Some(5),
         });
@@ -244,6 +246,7 @@ fn the_report_is_the_section_8_template_in_order() {
                 kind: "claude_channel".into(),
                 failure: None,
                 reported_wall_ms: 128,
+                attempt_wall_ms: 128,
             },
             WakeFact {
                 context: "t".into(),
@@ -251,6 +254,7 @@ fn the_report_is_the_section_8_template_in_order() {
                 kind: "codex_queue".into(),
                 failure: Some("timeout".into()),
                 reported_wall_ms: 142,
+                attempt_wall_ms: 142,
             },
             WakeFact {
                 context: "t".into(),
@@ -258,6 +262,7 @@ fn the_report_is_the_section_8_template_in_order() {
                 kind: "codex_queue".into(),
                 failure: None,
                 reported_wall_ms: 999,
+                attempt_wall_ms: 999,
             },
         ],
         identity: vec![IdentityFact {
@@ -534,6 +539,7 @@ fn a_withdrawal_with_no_recorded_time_is_counted_not_guessed() {
             owner_member: None,
             created_wall_ms: 110,
             answered_wall_ms: None,
+            resolved_wall_ms: None,
             withdrawn: true,
             withdrawn_wall_ms: None,
         }],
