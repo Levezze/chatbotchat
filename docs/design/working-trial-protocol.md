@@ -280,15 +280,15 @@ Each interval gets one cause, derived from the records:
 | Cause | Source |
 |---|---|
 | waiting on the user | an open request owned by the user |
-| waiting on human review, by policy | a HITL flag on a ready PR (T-07) |
+| waiting on human review, by policy | the owner's work item at `ready_to_merge` with HITL on (T-07), until the stage or the flag changes. PR observations come later. |
 | waiting on the Primarch | an open request or hold owned by the Primarch |
 | waiting on a resource | a hold on a named resource |
 | waiting on CI | a PR observation with checks pending on the current head |
 | waiting on another Chapter Master | an open request to a peer |
-| waiting on delivery | an item committed but not yet receipted |
-| ready but idle | a runnable obligation with nothing blocking it and no activity |
+| waiting on delivery | an actionable item committed but not yet receipted: a participant message, or a request opened to the owner or answered for it. Notices, introductions, closures and work events only inform and are not waited on. |
+| ready but idle | a runnable obligation with nothing blocking it and no activity. Not derived yet: it needs host turn facts, whether the host was idle or mid-turn after a receipt. |
 
-"Ready but idle" is the old failure, and it gets the most scrutiny. For each owner and each cause, the report shows:
+"Ready but idle" is the old failure, and it gets the most scrutiny. The records can't yet tell it from a member busy mid-turn, so it is reported as unknown until host turn facts exist, and the evidence for it is listed under Progress below. For each owner and each cause, the report shows:
 
 - the count;
 - the total time;
@@ -297,6 +297,16 @@ Each interval gets one cause, derived from the records:
 - the share of the owner's wall-clock time spent waiting.
 
 A wait whose cause can't be derived is reported as `unknown`, never guessed.
+
+### Progress (evidence, not waits)
+
+Some signs that work stopped have no cause the records can name. The report lists them in their own section, after `--stale-after` (default 30 minutes), and none of them enters a wait sum or a share:
+
+- **Receipt to first CBC activity**, for actionable items receipted in the window. A member coding after a receipt makes no CBC activity either, so this is not ready but idle.
+- **Unresponsive seats:** an actionable item unreceipted for longer than the threshold, with the wake attempts accepted and failed since the oldest one, by when each was attempted. A crashed host or a turn that never ended looks like this. A retired seat is not listed.
+- **Blocked with no open request:** a work item with `blocked_operation` set while its owner has no request open. A relayed answer leaves a request open, and so does a withdrawal no record dates. The duration is a lower bound ("at least") when the state before the block is unknown. The blocked text is never printed.
+- **Quiet work items:** no revision for longer than the threshold, and no open wait of the owner explains it. The cause is unknown.
+- Work items whose state no record gives are counted and left out.
 
 ### Approval prompts (headline)
 

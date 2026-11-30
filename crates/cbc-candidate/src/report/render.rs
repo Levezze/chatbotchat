@@ -24,6 +24,7 @@ pub(crate) fn render(
     tally: Option<&Tally>,
     samples: &[Samples],
     window: Window,
+    stale_after_ms: i64,
 ) -> String {
     let mut out = String::new();
     let o = &mut out;
@@ -77,6 +78,7 @@ pub(crate) fn render(
     );
 
     render_waits(o, facts, window);
+    render_progress(o, facts, window, stale_after_ms);
     render_approvals(o, facts, tally);
     render_delivery(o, facts, window);
     render_latency(o, facts, window);
@@ -181,6 +183,13 @@ pub(super) fn render_waits(o: &mut String, facts: &Facts, window: Window) {
             "  requests withdrawn with no recorded time: {undated} (left out)"
         );
     }
+    let unrecorded = unrecorded_review_spans(facts, window);
+    if unrecorded > 0 {
+        let _ = writeln!(
+            o,
+            "  work item spans with no recorded stage or HITL flag: {unrecorded} (left out of human review)"
+        );
+    }
     for cause in WaitCause::ALL {
         match cause.derivation() {
             Derivation::Known => {}
@@ -210,6 +219,202 @@ pub(super) fn render_waits(o: &mut String, facts: &Facts, window: Window) {
             wait.start_ms - window.from_ms,
             wait.end_ms - window.from_ms,
             if wait.open { " (open at until)" } else { "" }
+        );
+    }
+}
+
+/// `[a; b]` after a count, or nothing when there is nothing to list.
+fn listed(entries: &[String]) -> String {
+    if entries.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", entries.join("; "))
+    }
+}
+
+/// Whether the member may have a request of its own open at `until`. It stays open until the
+/// owner answers: a relay ends the asker's wait, not the request. A withdrawal no record dates
+/// may not have happened by `until`, so it leaves the request possibly open.
+fn may_have_open_request(facts: &Facts, context: &str, member: &str, until_ms: i64) -> bool {
+    facts.requests.iter().any(|r| {
+        r.context == context
+            && r.callback == member
+            && r.created_wall_ms <= until_ms
+            && r.resolved_wall_ms.is_none_or(|t| t > until_ms)
+            && r.withdrawn_wall_ms.is_none_or(|t| t > until_ms)
+    })
+}
+
+/// A request of the member's own whose withdrawal no record dates: the waits leave it out, but
+/// it may still have been open at `until`, so it may explain the member's quiet.
+fn undated_request(facts: &Facts, context: &str, member: &str, until_ms: i64) -> bool {
+    facts.requests.iter().any(|r| {
+        r.context == context && r.callback == member && r.created_wall_ms <= until_ms && untimed(r)
+    })
+}
+
+/// Retired by `until`: the seat can no longer receipt anything.
+fn retired(facts: &Facts, context: &str, member: &str, until_ms: i64) -> bool {
+    facts.identity.iter().any(|e| {
+        e.context == context
+            && e.member == member
+            && e.kind == "retired"
+            && e.at_wall_ms <= until_ms
+    })
+}
+
+/// Evidence that work stopped, kept apart from the waits: none of it is a cause, and none of it
+/// enters a sum or a share.
+pub(super) fn render_progress(o: &mut String, facts: &Facts, window: Window, stale_after_ms: i64) {
+    let until = window.until_ms;
+    let _ = writeln!(
+        o,
+        "\nProgress (evidence, not waits; listed after {stale_after_ms} ms)"
+    );
+
+    // Receipt to the member's next CBC activity, for receipts in the window. Not a wait: a
+    // member coding after a receipt makes no CBC activity either.
+    let mut values = Vec::new();
+    let (mut silent, mut estimates) = (0, 0);
+    for delivery in facts.deliveries.iter().filter(|d| d.actionable) {
+        let Some(receipted) = window.seen(&delivery.receipted) else {
+            continue;
+        };
+        if !window.holds(receipted.wall_ms) {
+            continue;
+        }
+        match window.seen(&delivery.active) {
+            Some(active) => {
+                let (ms, estimate) = receipted.until(active);
+                values.push(ms);
+                estimates += usize::from(estimate);
+            }
+            None => silent += 1,
+        }
+    }
+    let _ = writeln!(
+        o,
+        "  receipt to first CBC activity, actionable items: {} no activity by until={silent} estimates={estimates}",
+        distribution(&values)
+    );
+
+    // A seat holding an actionable item unreceipted for longer than the threshold: its host may
+    // have crashed, or a turn never ended. Wake attempts since the oldest such item say whether
+    // anything reached it.
+    let mut unresponsive: BTreeMap<SeatId, Vec<i64>> = BTreeMap::new();
+    for delivery in facts.deliveries.iter().filter(|d| d.actionable) {
+        let committed = delivery.committed.wall_ms;
+        if committed <= until
+            && window.seen(&delivery.receipted).is_none()
+            && until - committed > stale_after_ms
+            && !retired(facts, &delivery.context, &delivery.member, until)
+        {
+            unresponsive
+                .entry(seat_id(&delivery.context, &delivery.member))
+                .or_default()
+                .push(committed);
+        }
+    }
+    let seats: Vec<String> = unresponsive
+        .iter()
+        .map(|((context, member), commits)| {
+            let oldest = commits.iter().copied().min().unwrap_or(until);
+            let (mut accepted, mut failed) = (0, 0);
+            for wake in facts.wakes.iter().filter(|w| {
+                &w.context == context
+                    && &w.member == member
+                    && (oldest..=until).contains(&w.attempt_wall_ms)
+            }) {
+                match wake.failure {
+                    None => accepted += 1,
+                    Some(_) => failed += 1,
+                }
+            }
+            format!(
+                "{}: items={} oldest={} ms wake attempts since: accepted={accepted} failed={failed}",
+                seat_label(context, member),
+                commits.len(),
+                until - oldest
+            )
+        })
+        .collect();
+    let _ = writeln!(
+        o,
+        "  unresponsive seats (an actionable item unreceipted): {}{}",
+        seats.len(),
+        listed(&seats)
+    );
+
+    // Work items at `until`. Blocked work is explained by an open request of its owner; quiet
+    // work by any wait of its owner still open. The blocked text is never read.
+    let open_waits: BTreeSet<SeatId> = waits(facts, window)
+        .into_iter()
+        .filter(|w| w.open)
+        .map(|w| w.seat)
+        .collect();
+    let (mut blocked, mut quiet, mut unrecorded) = (Vec::new(), Vec::new(), 0);
+    for item in &facts.work_items {
+        let Some(current) = item.at(until) else {
+            continue;
+        };
+        let (Some(stage), Some(is_blocked)) = (&current.state.stage, current.state.blocked) else {
+            unrecorded += 1;
+            continue;
+        };
+        if matches!(stage.as_str(), "merged" | "abandoned") {
+            continue;
+        }
+        let label = format!(
+            "{} work item {}",
+            seat_label(&item.context, &item.owner),
+            item.item
+        );
+        if is_blocked {
+            if !may_have_open_request(facts, &item.context, &item.owner, until) {
+                // Since the first of the revisions that kept it blocked up to `until`. Exact
+                // only if the revision before that one is known to be unblocked.
+                let seen: Vec<_> = item
+                    .revisions
+                    .iter()
+                    .take_while(|r| r.at_wall_ms <= until)
+                    .collect();
+                let run = seen
+                    .iter()
+                    .rev()
+                    .take_while(|r| r.state.blocked == Some(true))
+                    .count();
+                let first = seen.len() - run;
+                let since = seen.get(first).map_or(current.at_wall_ms, |r| r.at_wall_ms);
+                let exact = first == 0 || seen[first - 1].state.blocked == Some(false);
+                let bound = if exact { "" } else { "at least " };
+                blocked.push(format!("{label}, blocked for {bound}{} ms", until - since));
+            }
+        } else if until - current.at_wall_ms > stale_after_ms
+            && !open_waits.contains(&seat_id(&item.context, &item.owner))
+            && !undated_request(facts, &item.context, &item.owner, until)
+        {
+            quiet.push(format!(
+                "{label}, no revision for {} ms",
+                until - current.at_wall_ms
+            ));
+        }
+    }
+    let _ = writeln!(
+        o,
+        "  blocked_operation set, no open request: {}{}",
+        blocked.len(),
+        listed(&blocked)
+    );
+    let _ = writeln!(
+        o,
+        "  quiet work items, no open wait explains it (cause unknown): {}{}",
+        quiet.len(),
+        listed(&quiet)
+    );
+    if unrecorded > 0 {
+        let _ = writeln!(
+            o,
+            "  work items with no recorded state at until: {unrecorded} (left out)"
         );
     }
 }

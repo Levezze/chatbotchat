@@ -54,6 +54,7 @@ async fn run(
             samples: &[],
             from_ms: None,
             until_ms: until,
+            stale_after_ms: 30 * 60 * 1000,
         },
     )
     .await
@@ -122,7 +123,12 @@ async fn the_report_reads_state_at_until_from_timestamps_not_the_end_state() {
     assert!(committed >= 2, "the message and the request events: {text}");
     assert_eq!(receipted, committed);
     line(&text, "  project/worker — waiting on delivery: count=");
-    line(&text, "  project/worker — ready but idle: count=");
+    // A receipt opens no wait: coding and idling look the same in the records.
+    assert!(!text.contains("ready but idle: count="), "{text}");
+    line(
+        &text,
+        "  receipt to first CBC activity, actionable items: n=",
+    );
 
     // The same end snapshot, cut at `mid`: the answer is in the file but after `until`, so the
     // request is still open, and the answer's event is not yet committed.
@@ -134,17 +140,14 @@ async fn the_report_reads_state_at_until_from_timestamps_not_the_end_state() {
     assert!(delivered(&early).0 < committed);
     assert!(early.contains("(open at until)"));
 
-    // Cut at the baseline: nothing in the trial had happened yet. The lead's receipt of the
-    // room introduction came before the baseline, and it has done nothing since, so its wait
-    // is carried in, clipped to the empty window and still open; the worker had not been
-    // asked anything.
+    // Cut at the baseline: nothing in the trial had happened yet. The room introduction only
+    // informs, so neither member waits on anything.
     let none = run(&case, &manifest, &end, Some(base.taken_wall_ms), None)
         .await
         .unwrap();
     assert_eq!(delivered(&none), (0, 0));
     assert!(!none.contains("project/worker — waiting"), "{none}");
-    let carried = line(&none, "  project/lead — ready but idle: ");
-    assert!(carried.contains("count=1 open=1 sum=0 ms"), "{carried}");
+    assert!(!none.contains("project/lead — "), "{none}");
     line(&none, "  wake attempts: none reported in the window");
 }
 
@@ -204,8 +207,8 @@ async fn a_coalesced_room_notice_is_superseded_not_pending() {
     let base = snap(&case).await;
     let manifest = manifest(&base, &sha256_file(&base.file).unwrap());
     // A notice to the lead every two messages. The second notice replaces the first while it
-    // is unread, so the first is never offered or receipted: it is superseded, not pending,
-    // and the lead is not still waiting on it.
+    // is unread, so the first is never offered or receipted: it is superseded, not pending.
+    // A notice only informs, so the lead waits on none of them.
     for (n, key) in ["k1", "k2", "k3", "k4"].iter().enumerate() {
         case.store
             .send_with_notice_interval(&case.lead, &case.report_room, key, &format!("m{n}"), 2)
@@ -223,8 +226,10 @@ async fn a_coalesced_room_notice_is_superseded_not_pending() {
         line(&text, "  pending at until: "),
         "  pending at until: never offered=0 offered, not receipted=0"
     );
-    let waiting = line(&text, "  project/lead — waiting on delivery: ");
-    assert!(waiting.contains("count=2 open=0 "), "{waiting}");
+    assert!(
+        !text.contains("  project/lead — waiting on delivery: "),
+        "{text}"
+    );
 }
 
 async fn notice_every_two(case: &Case, who: &SessionBinding, key: &str) {
@@ -270,7 +275,10 @@ async fn a_notice_held_in_a_batch_across_a_handoff_stays_pending() {
         line(&text, "  pending at until: "),
         "  pending at until: never offered=1 offered, not receipted=1"
     );
-    assert!(line(&text, "  project/lead — waiting on delivery: ").contains(" open=2 "));
+    assert!(
+        !text.contains("  project/lead — waiting on delivery: "),
+        "{text}"
+    );
 
     case.store
         .bind_member("project", "lead", "device", "lead-session-3")
@@ -283,7 +291,10 @@ async fn a_notice_held_in_a_batch_across_a_handoff_stays_pending() {
         "  pending at until: never offered=1 offered, not receipted=0"
     );
     line(&text, "  superseded at an unknown time: 1 ");
-    assert!(line(&text, "  project/lead — waiting on delivery: ").contains(" open=1 "));
+    assert!(
+        !text.contains("  project/lead — waiting on delivery: "),
+        "{text}"
+    );
 
     // Cut before the newer notice, the dropped notice was still pending, beside the worker's two
     // unread messages: the later snapshot must say what the earlier one said.
@@ -467,6 +478,7 @@ async fn the_cost_section_reads_the_sampler_file_cut_on_the_window() {
             samples: &[("samples-1-normal.jsonl", &samples)],
             from_ms: None,
             until_ms: None,
+            stale_after_ms: 30 * 60 * 1000,
         },
     )
     .await
@@ -500,6 +512,7 @@ async fn the_cost_section_reads_the_sampler_file_cut_on_the_window() {
             samples: &[("bad.jsonl", &b"secret command line\n"[..])],
             from_ms: None,
             until_ms: None,
+            stale_after_ms: 30 * 60 * 1000,
         },
     )
     .await
@@ -554,6 +567,7 @@ async fn normal_and_debug_runs_are_read_from_their_own_files_into_one_cost_secti
                     samples: &samples,
                     from_ms: None,
                     until_ms: None,
+                    stale_after_ms: 30 * 60 * 1000,
                 },
             )
             .await
@@ -595,4 +609,88 @@ async fn normal_and_debug_runs_are_read_from_their_own_files_into_one_cost_secti
         error.to_string(),
         "samples normal.jsonl and debug.jsonl overlap in time: one sampler at a time"
     );
+}
+
+/// Work item state at `until` comes from registration, work events and the end state. An item
+/// marked ready to merge with HITL on waits on human review; blocked work with no open request is
+/// listed, and the text of `blocked_operation` never reaches the report.
+#[tokio::test]
+async fn work_items_give_human_review_waits_and_blocked_work() {
+    use cbc_candidate::work::{Stage, WorkPatch};
+    let case = fixture().await;
+    let base = snap(&case).await;
+    let manifest = manifest(&base, &sha256_file(&base.file).unwrap());
+    let store = &case.store;
+    store
+        .register_work_item(&case.worker, "feat-a", "Parser", "reg-a")
+        .await
+        .unwrap();
+    store
+        .update_work_item(
+            &case.worker,
+            "feat-a",
+            1,
+            "u-a",
+            &WorkPatch {
+                stage: Some(Stage::ReadyToMerge),
+                ..WorkPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .owner_set_work_hitl("project", "feat-a", true, "h-a")
+        .await
+        .unwrap();
+    store
+        .register_work_item(&case.worker, "feat-b", "Lexer", "reg-b")
+        .await
+        .unwrap();
+    store
+        .update_work_item(
+            &case.worker,
+            "feat-b",
+            1,
+            "u-b",
+            &WorkPatch {
+                stage: Some(Stage::Implementing),
+                blocked_operation: Some(Some("needs-the-staging-secret".into())),
+                ..WorkPatch::default()
+            },
+        )
+        .await
+        .unwrap();
+    let blocked = snap(&case).await;
+    store
+        .open_request(
+            &case.worker,
+            &RequestOwner::User,
+            None,
+            "Which secret?",
+            "q1",
+        )
+        .await
+        .unwrap();
+    let end = snap(&case).await;
+
+    let text = run(&case, &manifest, &end, Some(blocked.taken_wall_ms), None)
+        .await
+        .unwrap();
+    assert!(!text.contains("needs-the-staging-secret"), "{text}");
+    let review = line(
+        &text,
+        "  project/worker — waiting on human review, by policy: ",
+    );
+    assert!(review.contains("count=1 open=1"), "{review}");
+    let listed = line(&text, "  blocked_operation set, no open request: ");
+    assert!(
+        listed.starts_with("  blocked_operation set, no open request: 1 [project/worker work item feat-b, blocked for "),
+        "{listed}"
+    );
+    assert!(!text.contains("no recorded state at until"), "{text}");
+
+    // Asking the user explains the block.
+    let asked = run(&case, &manifest, &end, None, None).await.unwrap();
+    line(&asked, "  blocked_operation set, no open request: 0");
+    assert!(!asked.contains("needs-the-staging-secret"), "{asked}");
 }

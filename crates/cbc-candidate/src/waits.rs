@@ -64,7 +64,7 @@ impl WaitCause {
         match self {
             Self::User | Self::ChapterMaster | Self::Delivery => Derivation::Known,
             Self::HumanReview => Derivation::Partial {
-                missing: "a PR observation saying the PR is ready (the HITL flag exists)",
+                missing: "PR observations: the wait runs from the member's own ready_to_merge with HITL on, not from a PR check",
             },
             Self::Primarch => Derivation::Partial {
                 missing: "holds (#114); open requests to the Primarch are derived",
@@ -75,8 +75,10 @@ impl WaitCause {
             Self::Ci => Derivation::Unknown {
                 needs: "PR observations with check state on the current head",
             },
-            Self::ReadyIdle => Derivation::Partial {
-                missing: "holds (#114): receipt to first activity is derived, not whether anything else blocked the member",
+            // Receipt to the next CBC activity is printed as evidence, not as this wait: a member
+            // coding after a receipt makes no CBC activity either.
+            Self::ReadyIdle => Derivation::Unknown {
+                needs: "host turn facts: whether the host was idle or mid-turn after a receipt",
             },
         }
     }
