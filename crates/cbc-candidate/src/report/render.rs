@@ -245,6 +245,14 @@ fn may_have_open_request(facts: &Facts, context: &str, member: &str, until_ms: i
     })
 }
 
+/// A request of the member's own whose withdrawal no record dates: the waits leave it out, but
+/// it may still have been open at `until`, so it may explain the member's quiet.
+fn undated_request(facts: &Facts, context: &str, member: &str, until_ms: i64) -> bool {
+    facts.requests.iter().any(|r| {
+        r.context == context && r.callback == member && r.created_wall_ms <= until_ms && untimed(r)
+    })
+}
+
 /// Retired by `until`: the seat can no longer receipt anything.
 fn retired(facts: &Facts, context: &str, member: &str, until_ms: i64) -> bool {
     facts.identity.iter().any(|e| {
@@ -383,6 +391,7 @@ pub(super) fn render_progress(o: &mut String, facts: &Facts, window: Window, sta
             }
         } else if until - current.at_wall_ms > stale_after_ms
             && !open_waits.contains(&seat_id(&item.context, &item.owner))
+            && !undated_request(facts, &item.context, &item.owner, until)
         {
             quiet.push(format!(
                 "{label}, no revision for {} ms",

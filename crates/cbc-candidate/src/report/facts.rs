@@ -200,9 +200,12 @@ pub(super) fn fill_states(revisions: &mut [RevisionFact]) {
         after: fn(&T) -> Option<T>,
         before: fn(&T) -> Option<T>,
     ) {
+        // A forward and a backward sweep each round, so a known value crosses the whole
+        // history in one round; another round runs only if an inference opened a new one.
+        let n = revisions.len();
         loop {
             let mut learned = false;
-            for i in 1..revisions.len() {
+            for i in (1..n).chain((1..n).rev()) {
                 let changed = revisions[i].changed.iter().any(|c| c == name);
                 let earlier = get(&mut revisions[i - 1].state).clone();
                 let later = get(&mut revisions[i].state).clone();

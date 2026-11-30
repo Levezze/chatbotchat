@@ -558,3 +558,61 @@ fn progress_reads_each_fact_at_the_time_it_happened() {
         "retired after until: {o}"
     );
 }
+
+/// A withdrawal no record dates may not have happened by `until`: its request may still explain
+/// an owner's quiet item, so the item is not listed as quiet.
+#[test]
+fn an_undated_withdrawal_may_still_explain_quiet_work() {
+    let mut withdrawn = request("feature", "q1", 105);
+    withdrawn.withdrawn = true;
+    let quiet = work_item(
+        "feature",
+        "c",
+        vec![
+            registered(100),
+            revision(
+                110,
+                &["stage"],
+                Some("implementing"),
+                Some(false),
+                Some(false),
+            ),
+        ],
+    );
+    let facts = Facts {
+        seats: vec![seat("feature", "feature_lead", "claude")],
+        requests: vec![withdrawn],
+        work_items: vec![quiet],
+        ..Facts::default()
+    };
+    let mut o = String::new();
+    render_progress(
+        &mut o,
+        &facts,
+        Window {
+            from_ms: 100,
+            until_ms: 200,
+        },
+        STALE,
+    );
+    assert!(o.contains("(cause unknown): 0\n"), "{o}");
+}
+
+/// The end state alone gives a stage, and it reaches back across every revision that left the
+/// stage alone.
+#[test]
+fn a_known_value_reaches_back_across_a_long_history() {
+    let mut revisions = vec![registered(100), revision(101, &["stage"], None, None, None)];
+    revisions.extend((2..2000).map(|i| revision(100 + i, &["summary"], None, None, None)));
+    revisions.push(revision(
+        3000,
+        &["summary"],
+        Some("in_review"),
+        Some(false),
+        Some(false),
+    ));
+    let item = work_item("feature", "long", revisions);
+    assert!(item.revisions[1..]
+        .iter()
+        .all(|r| r.state.stage.as_deref() == Some("in_review")));
+}
